@@ -12,7 +12,6 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from typing import Dict, List, Optional
 
-import schedule
 import yaml
 from dotenv import load_dotenv
 
@@ -557,11 +556,59 @@ def poll(config: Optional[dict] = None) -> None:
 def poll_cycle(config: Optional[dict] = None) -> None:
     """Finish alert work before serializing one independent calendar request."""
     poll(config)
+    poll_calendar()
+
+
+def poll_calendar() -> dict:
+    """Check one calendar job without running alerts or recovery."""
     from calendar_worker import process_pending_calendar_request
 
     result = process_pending_calendar_request()
     if result.get("processed") or result.get("status") == "persistence_failed":
         print(f"[calendar] {result.get('status')}; processed={result.get('processed', 0)}")
+    return result
+
+
+def _calendar_retry_delay(result, consecutive_failures):
+    """Provider backoff affects calendar checks only, never alert recovery."""
+    if not isinstance(result, dict):
+        return 15
+    if result.get("provider_status") in (401, 403, 429):
+        return 300
+    if (result.get("provider_outcome") in ("timeout", "network_error", "provider_exception")
+            or result.get("error_code") == "provider_failed" or consecutive_failures >= 3):
+        return 60
+    return 15
+
+
+def run_continuous(config: dict, *, clock=None, sleep=None, alert_poll=None, calendar_poll=None) -> None:
+    """Independent cadences, with one synchronous owner of the Disney profile.
+
+    Alert cadence remains measured from the preceding alert's completion.
+    Calendar checks wait 15 seconds after completion, with bounded provider
+    backoff. Missed ticks never catch up in a burst. Alerts may delay calendars.
+    """
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    alert_poll = alert_poll or poll
+    calendar_poll = calendar_poll or poll_calendar
+    alert_interval = int(config.get("polling_interval_minutes", 10)) * 60
+    next_alert = next_calendar = clock()
+    calendar_failures = 0
+    while True:
+        if clock() >= next_alert:
+            alert_poll(config)
+            next_alert = clock() + alert_interval
+        if clock() >= next_calendar:
+            result = calendar_poll()
+            if isinstance(result, dict):
+                if result.get("status") in ("failed", "persistence_failed"):
+                    calendar_failures += 1
+                elif result.get("status") in ("complete", "partial"):
+                    calendar_failures = 0
+            next_calendar = clock() + _calendar_retry_delay(result, calendar_failures)
+        # Short sleeps let a newly queued job be picked up at the next tick.
+        sleep(min(1.0, max(0.001, min(next_alert, next_calendar) - clock())))
 
 
 def main() -> None:
@@ -580,13 +627,8 @@ def main() -> None:
         return
 
     print(f"[bot] Starting — polling every {interval} minute(s).  Ctrl-C to stop.")
-    poll_cycle(config)  # immediate first check
-
-    schedule.every(interval).minutes.do(poll_cycle, config=config)
     try:
-        while True:
-            schedule.run_pending()
-            time.sleep(30)
+        run_continuous(config)
     except KeyboardInterrupt:
         print("\n[bot] Stopped.")
         sys.exit(0)

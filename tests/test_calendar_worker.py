@@ -1,5 +1,7 @@
 import copy
 import hashlib
+import io
+import json
 import unittest
 from datetime import date, datetime, timezone
 from unittest.mock import Mock, patch
@@ -93,7 +95,9 @@ class CalendarWorkerTest(unittest.TestCase):
         return outcome, database, provider
 
     def test_complete_receipt_covers_empty_dates_and_exact_party_range(self):
-        outcome, db, provider = self.run_job()
+        response = valid_response()
+        response["data"]["restaurants"].update({"2026-11-06": [], "2026-11-08": []})
+        outcome, db, provider = self.run_job(response)
         self.assertEqual(outcome["status"], "complete")
         provider.assert_called_once_with(facility_id="19433706", slug="space-220", party_size=4,
                                          start_date="2026-11-06", end_date="2026-11-08")
@@ -106,6 +110,7 @@ class CalendarWorkerTest(unittest.TestCase):
         self.assertEqual(scan["provider_status"], 200)
         self.assertEqual(scan["provider_request_id"], "provider-request-1")
         self.assertEqual(scan["worker_commit"], "a" * 40)
+        self.assertEqual(scan["coverage_contract"], "explicit-days-v1")
         self.assertTrue(scan["observed_at"])
         tables = {table for method, table, params, payload in db.calls}
         self.assertEqual(tables, {"dining_calendar_requests", "dining_calendar_scans", "dining_calendar_days", "dining_calendar_slots"})
@@ -113,16 +118,46 @@ class CalendarWorkerTest(unittest.TestCase):
     def test_offer_references_are_hashed_and_times_normalized(self):
         outcome, db, provider = self.run_job()
         slot = db.posted("dining_calendar_slots")[0][0]
-        self.assertEqual(slot["time"], "18:30")
+        self.assertEqual(slot["time"], "18:30:00")
         self.assertEqual(slot["meal_period"], "DINNER")
         self.assertEqual(slot["offer_ref_hash"], hashlib.sha256(b"private-offer-token").hexdigest())
         self.assertNotIn("private-offer-token", repr(db.calls))
 
-    def test_valid_empty_response_is_complete_with_no_slots(self):
-        outcome, db, provider = self.run_job(valid_response({}))
+    def test_explicit_empty_dates_are_complete_with_no_slots(self):
+        outcome, db, provider = self.run_job(valid_response({day: [] for day in ("2026-11-06", "2026-11-07", "2026-11-08")}))
         self.assertEqual(outcome["status"], "complete")
         self.assertEqual(db.posted("dining_calendar_slots"), [])
         self.assertTrue(all(day["coverage_status"] == "complete" for day in db.posted("dining_calendar_days")[0]))
+
+    def test_omitted_days_remain_unknown_and_scan_is_partial(self):
+        outcome, db, _ = self.run_job()
+        self.assertEqual(outcome["status"], "partial")
+        self.assertEqual(db.posted("dining_calendar_days")[0], [
+            {"scan_id": outcome["scan_id"], "date": "2026-11-06", "coverage_status": "unknown"},
+            {"scan_id": outcome["scan_id"], "date": "2026-11-07", "coverage_status": "complete"},
+            {"scan_id": outcome["scan_id"], "date": "2026-11-08", "coverage_status": "unknown"},
+        ])
+
+    def test_no_date_keys_cannot_certify_empty_inventory(self):
+        outcome, db, _ = self.run_job(valid_response({}))
+        self.assertEqual(outcome["status"], "partial")
+        self.assertTrue(all(day["coverage_status"] == "unknown" for day in db.posted("dining_calendar_days")[0]))
+        self.assertEqual(db.posted("dining_calendar_slots"), [])
+
+    def test_well_formed_empty_meal_groups_certify_only_their_explicit_day(self):
+        response = valid_response({"2026-11-07": [{
+            "mealPeriodType": "Dinner", "offersByAccessibility": [{"offers": []}],
+        }]})
+        outcome, db, _ = self.run_job(response)
+        self.assertEqual(outcome["status"], "partial")
+        self.assertEqual([day["coverage_status"] for day in db.posted("dining_calendar_days")[0]], ["unknown", "complete", "unknown"])
+        self.assertEqual(db.posted("dining_calendar_slots"), [])
+
+    def test_malformed_explicit_day_cannot_certify_any_empty_days(self):
+        response = valid_response({"2026-11-06": [], "2026-11-07": [{"mealPeriodType": "Dinner"}]})
+        outcome, db, _ = self.run_job(response)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertTrue(all(day["coverage_status"] == "unknown" for day in db.posted("dining_calendar_days")[0]))
 
     def test_http_errors_and_malformed_payloads_never_certify_empty_days(self):
         invalid = [
@@ -236,6 +271,81 @@ class CalendarWorkerTest(unittest.TestCase):
             meals.append({"mealPeriodType": period, "offersByAccessibility": [{"offers": [{"time": clock}]}]})
         slots = calendar_worker.normalize_calendar_response(response, ["2026-11-07"])
         self.assertEqual({slot["meal_period"] for slot in slots}, {"BREAKFAST", "LUNCH", "DINNER"})
+
+    def test_unrecognized_meal_groups_never_become_dinner_or_empty_days(self):
+        for period in ("Character Dining", "Character", "Evening", ""):
+            with self.subTest(period=period):
+                response = valid_response()
+                response["data"]["restaurants"]["2026-11-07"][0]["mealPeriodType"] = period
+                outcome, db, _ = self.run_job(response)
+                self.assertIn(outcome["error_code"], ("unsupported_meal_period", "provider_malformed"))
+                self.assertEqual(db.posted("dining_calendar_slots"), [])
+                self.assertTrue(all(day["coverage_status"] == "unknown" for day in db.posted("dining_calendar_days")[0]))
+
+    def test_explicit_special_and_brunch_times_keep_source_classification(self):
+        for source_period, normalized_period in (("Special", "UNKNOWN"), ("Brunch", "BRUNCH")):
+            output = io.StringIO()
+            with self.subTest(source_period=source_period), patch("sys.stdout", output):
+                response = valid_response()
+                response["data"]["restaurants"]["2026-11-07"][0]["mealPeriodType"] = source_period
+                outcome, db, _ = self.run_job(response)
+                self.assertEqual(outcome["status"], "partial")
+                slot = db.posted("dining_calendar_slots")[0][0]
+                self.assertEqual((slot["date"], slot["time"], slot["meal_period"]), ("2026-11-07", "18:30:00", normalized_period))
+                self.assertNotEqual(slot["meal_period"], "DINNER")
+                self.assertEqual(json.loads(output.getvalue())["source_meal_periods"], [source_period.upper()])
+
+    def test_seconds_are_preserved_for_distinct_offers_in_the_same_minute(self):
+        response = valid_response()
+        offers = response["data"]["restaurants"]["2026-11-07"][0]["offersByAccessibility"][0]["offers"]
+        offers[:] = [{"time": "13:00:59"}, {"time": "13:00:01"}]
+        _, db, _ = self.run_job(response)
+        slots = db.posted("dining_calendar_slots")[0]
+        self.assertEqual([slot["time"] for slot in slots], ["13:00:01", "13:00:59"])
+        self.assertEqual([slot["label"] for slot in slots], ["1:00 PM", "1:00 PM"])
+
+    def test_minute_times_normalize_to_zero_seconds_for_stable_deduplication(self):
+        response = valid_response()
+        offers = response["data"]["restaurants"]["2026-11-07"][0]["offersByAccessibility"][0]["offers"]
+        offers[:] = [{"time": "13:00"}, {"time": "13:00:00"}]
+        _, db, _ = self.run_job(response)
+        self.assertEqual([slot["time"] for slot in db.posted("dining_calendar_slots")[0]], ["13:00:00"])
+
+    def test_failed_provider_tracking_id_is_persisted_with_safe_timed_log(self):
+        output = io.StringIO()
+        with patch("sys.stdout", output), patch.object(calendar_worker.time, "monotonic", side_effect=[10.0, 12.5]):
+            outcome, db, _ = self.run_job({"status": 404, "data": None, "request_id": "provider-request-404", "outcome": "http_response"})
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(outcome["provider_status"], 404)
+        self.assertEqual(outcome["provider_outcome"], "http_response")
+        scan = db.posted("dining_calendar_scans")[0]
+        self.assertEqual(scan["provider_request_id"], "provider-request-404")
+        self.assertEqual(scan["provider_status"], 404)
+        log = json.loads(output.getvalue().strip())
+        self.assertEqual(log["duration_ms"], 2500)
+        self.assertEqual(log["provider_request_id"], "provider-request-404")
+        self.assertEqual(log["worker_commit"], "a" * 40)
+        self.assertEqual(log["outcome"], "http_response")
+        self.assertEqual(log["endpoint"], "/dine-res/api/availability/4/2026-11-06,2026-11-08?facilityId=19433706&entityType=restaurant")
+        self.assertTrue(log["started_at"] and log["completed_at"])
+        self.assertNotIn("data", log)
+
+    def test_unsafe_tracking_ids_and_outcomes_are_not_logged_or_persisted(self):
+        for unsafe in ("Bearer private-token", "private.jwt.token", "https://secret.example/token", "a" * 129):
+            output = io.StringIO()
+            with self.subTest(unsafe=unsafe), patch("sys.stdout", output):
+                _, db, _ = self.run_job({"status": 404, "data": {"secret": "private-provider-body"}, "request_id": unsafe, "outcome": "private-provider-body"})
+                self.assertIsNone(db.posted("dining_calendar_scans")[0]["provider_request_id"])
+                self.assertNotIn(unsafe, output.getvalue())
+                self.assertNotIn("private-provider-body", output.getvalue())
+
+    def test_provider_exception_has_safe_outcome_log(self):
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            outcome, _, _ = self.run_job(error=RuntimeError("private-auth-cookie"))
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(json.loads(output.getvalue())["outcome"], "provider_exception")
+        self.assertNotIn("private-auth-cookie", output.getvalue())
 
     def test_calendar_runs_only_after_alert_poll_finishes(self):
         sequence = []

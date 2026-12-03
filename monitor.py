@@ -732,6 +732,8 @@ def fetch_calendar_availability_via_playwright(
                 """async ({partySize, start, end, facilityId, token, fetchTimeoutMs}) => {
                   const controller = new AbortController();
                   const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
+                  let status = 0;
+                  let requestId = null;
                   try {
                     const resp = await fetch(
                       `/dine-res/api/availability/${partySize}/${start},${end}?facilityId=${facilityId}&entityType=restaurant`,
@@ -743,13 +745,20 @@ def fetch_calendar_availability_via_playwright(
                         'accept': 'application/json, text/plain, */*',
                       }, signal: controller.signal}
                     );
+                    status = resp.status;
+                    requestId = resp.headers.get('x-request-id') || resp.headers.get('x-correlation-id') || null;
+                    let data = null;
+                    if (status === 200) {
+                      try { data = await resp.json(); }
+                      catch (e) { return {status, data: null, request_id: requestId,
+                        outcome: e.name === 'AbortError' ? 'timeout' : 'invalid_json'}; }
+                    }
                     return {
-                      status: resp.status,
-                      data: resp.status === 200 ? await resp.json() : null,
-                      request_id: resp.headers.get('x-request-id') || resp.headers.get('x-correlation-id') || null,
+                      status, data, request_id: requestId, outcome: 'http_response',
                     };
                   } catch (e) {
-                    return {status: 0, data: null};
+                    return {status, data: null, request_id: requestId,
+                      outcome: e.name === 'AbortError' ? 'timeout' : 'network_error'};
                   } finally {
                     clearTimeout(timer);
                   }
