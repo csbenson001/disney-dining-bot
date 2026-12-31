@@ -1,14 +1,16 @@
 """Read-only Disney calendar jobs, independent of alert watches and baselines.
 
-One queued request is claimed atomically and handled after the normal alert
-poll. Only validated provider responses produce complete per-date coverage.
+One queued request is claimed atomically. The scheduler serializes browser work
+with alert polling. Only validated responses produce complete date coverage.
 This module never calls a notification provider or reads/writes alert state.
 """
 
 import hashlib
+import json
 import os
 import re
 import subprocess
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -99,6 +101,62 @@ def _worker_commit():
         return None
 
 
+def _safe_provider_request_id(value):
+    # Tracking headers only: reject whitespace, URLs, JWTs and oversized values.
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else None
+
+
+def _provider_status(result):
+    value = result.get("status") if isinstance(result, dict) else None
+    return value if type(value) is int and (value == 0 or 100 <= value <= 599) else None
+
+
+def _provider_outcome(result):
+    outcome = result.get("outcome") if isinstance(result, dict) else "provider_exception"
+    if outcome in ("http_response", "timeout", "network_error", "invalid_json", "provider_exception"):
+        return outcome
+    status = _provider_status(result)
+    return "http_response" if status and status >= 100 else "network_error"
+
+
+def _source_meal_periods(result):
+    """Allowlisted provider classifications for diagnostic provenance only."""
+    data = result.get("data") if isinstance(result, dict) else None
+    restaurants = data.get("restaurants") if isinstance(data, dict) else None
+    periods = set()
+    if isinstance(restaurants, dict):
+        for meals in restaurants.values():
+            for meal in meals if isinstance(meals, list) else []:
+                period = meal.get("mealPeriodType") if isinstance(meal, dict) else None
+                if isinstance(period, str) and period.upper() in ("BREAKFAST", "LUNCH", "DINNER", "SPECIAL", "BRUNCH"):
+                    periods.add(period.upper())
+    return sorted(periods)
+
+
+def _fetch_with_evidence(job, covered_dates):
+    """Log only fixed fields and safe tracking metadata, never provider bodies."""
+    started_at, started = _utc_now(), time.monotonic()
+    result = None
+    try:
+        result = fetch_calendar_availability_via_playwright(
+            facility_id=job["facility_id"], slug=job["slug"], party_size=job["party_size"],
+            start_date=covered_dates[0], end_date=covered_dates[-1],
+        )
+        return result
+    finally:
+        status = _provider_status(result)
+        print(json.dumps({
+            "event": "calendar_provider", "request_id": job["id"],
+            "worker_commit": _worker_commit(), "provider_status": status,
+            "source_meal_periods": _source_meal_periods(result),
+            "provider_request_id": _safe_provider_request_id(result.get("request_id")) if isinstance(result, dict) else None,
+            "started_at": started_at, "completed_at": _utc_now(),
+            "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
+            "outcome": _provider_outcome(result),
+            "endpoint": f"/dine-res/api/availability/{job['party_size']}/{covered_dates[0]},{covered_dates[-1]}?facilityId={job['facility_id']}&entityType=restaurant",
+        }, sort_keys=True))
+
+
 def _date_range(start: str, end: str) -> List[str]:
     try:
         first, last = date.fromisoformat(start), date.fromisoformat(end)
@@ -123,11 +181,10 @@ def _request_dates(job: Dict[str, Any]) -> List[str]:
 
 
 def normalize_calendar_response(result: Dict[str, Any], covered_dates: List[str]) -> List[Dict[str, Any]]:
-    """A correct HTTP 200 certifies the exact requested interval, including empty days.
+    """Validate explicit date groups; missing dates never certify empty inventory.
 
-    Disney omits dates with no offers. Missing dates inside a valid response are
-    empty; missing/invalid response structure is a failure, never a sold-out day.
-    Raw offer identifiers remain private and only their hash is persisted.
+    A Special group preserves observed times as UNKNOWN, without inferring a
+    conventional meal from the clock. Raw offer IDs remain private and hashed.
     """
     if not isinstance(result, dict) or result.get("status") != 200:
         raise CalendarError("provider_http_error", "Disney did not return a successful calendar response")
@@ -147,8 +204,11 @@ def normalize_calendar_response(result: Dict[str, Any], covered_dates: List[str]
                 raise CalendarError("provider_malformed", "Disney returned an invalid meal group")
             period = str(meal.get("mealPeriodType") or "").upper()
             groups = meal.get("offersByAccessibility")
-            if period not in ("BREAKFAST", "LUNCH", "DINNER") or not isinstance(groups, list):
+            if period in ("CHARACTER", "CHARACTER DINING"):
+                raise CalendarError("unsupported_meal_period", "Disney returned an unsupported meal group; calendar days remain unknown")
+            if period not in ("BREAKFAST", "LUNCH", "DINNER", "SPECIAL", "BRUNCH") or not isinstance(groups, list):
                 raise CalendarError("provider_malformed", "Disney returned incomplete meal coverage")
+            period = "UNKNOWN" if period == "SPECIAL" else period
             for group in groups:
                 if not isinstance(group, dict) or not isinstance(group.get("offers"), list):
                     raise CalendarError("provider_malformed", "Disney returned incomplete offer coverage")
@@ -158,8 +218,9 @@ def normalize_calendar_response(result: Dict[str, Any], covered_dates: List[str]
                     raw_time = offer.get("time")
                     if not isinstance(raw_time, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", raw_time):
                         raise CalendarError("provider_malformed", "Disney returned an invalid reservation time")
+                    exact_time = raw_time if len(raw_time) == 8 else f"{raw_time}:00"
                     clock = raw_time[:5]
-                    identity = (day, clock, period)
+                    identity = (day, exact_time, period)
                     if identity in seen:
                         continue
                     seen.add(identity)
@@ -168,7 +229,7 @@ def normalize_calendar_response(result: Dict[str, Any], covered_dates: List[str]
                         label = datetime.strptime(clock, "%H:%M").strftime("%I:%M %p").lstrip("0")
                     offer_id = offer.get("offerId")
                     slots.append({
-                        "date": day, "time": clock, "label": label[:80], "meal_period": period,
+                        "date": day, "time": exact_time, "label": label[:80], "meal_period": period,
                         "offer_ref_hash": hashlib.sha256(str(offer_id).encode()).hexdigest() if offer_id else None,
                     })
     return sorted(slots, key=lambda slot: (slot["date"], slot["time"], slot["meal_period"]))
@@ -194,7 +255,8 @@ def _persist(job: Dict[str, Any], *, status: str, observed_at: str,
         "facility_id": job["facility_id"], "party_size": job["party_size"],
         "start_date": job["start_date"], "end_date": job["end_date"],
         "status": "failed", "source": "disney-dining-bot", "observed_at": observed_at,
-        "provider_status": provider_status, "provider_request_id": provider_request_id,
+        "coverage_contract": "explicit-days-v1",
+        "provider_status": provider_status, "provider_request_id": _safe_provider_request_id(provider_request_id),
         "worker_commit": _worker_commit(), "error_code": "persistence_pending",
         "error_message": "Calendar receipt is being persisted",
     }
@@ -263,20 +325,21 @@ def process_pending_calendar_request() -> Dict[str, Any]:
         covered_dates = [day for day in dates if today <= day <= maximum]
         if not covered_dates:
             raise CalendarError("outside_booking_window", "No requested dates are inside the current booking window")
-        result = fetch_calendar_availability_via_playwright(
-            facility_id=job["facility_id"], slug=job["slug"], party_size=job["party_size"],
-            start_date=covered_dates[0], end_date=covered_dates[-1],
-        )
+        result = _fetch_with_evidence(job, covered_dates)
         slots = normalize_calendar_response(result, covered_dates)
+        # Only explicit, fully validated date keys certify coverage. Successful
+        # envelopes may omit dates; their no-offer semantics are not proven.
+        observed_dates = [day for day in covered_dates if day in result["data"]["restaurants"]]
         if not _owns_claim(job):
             raise CalendarError("claim_lost", "Calendar request lease was replaced")
-        status = "complete" if len(covered_dates) == len(dates) else "partial"
+        status = "complete" if len(observed_dates) == len(dates) else "partial"
+        omitted_dates = len(observed_dates) != len(covered_dates)
         scan_id = _persist(
             job, status=status, observed_at=_utc_now(), provider_status=result["status"],
             provider_request_id=result.get("request_id"), dates=dates,
-            covered_dates=covered_dates, slots=slots,
-            error_code="partial_booking_window" if status == "partial" else None,
-            error_message="Dates outside the current booking window remain unknown" if status == "partial" else None,
+            covered_dates=observed_dates, slots=slots,
+            error_code=("partial_provider_coverage" if omitted_dates else "partial_booking_window") if status == "partial" else None,
+            error_message=("Dates omitted by Disney remain unknown" if omitted_dates else "Dates outside the current booking window remain unknown") if status == "partial" else None,
         )
         completed = _db("PATCH", "dining_calendar_requests", params={
             "id": f"eq.{job['id']}", "status": "eq.processing", "claim_token": f"eq.{job['claim_token']}",
@@ -294,7 +357,8 @@ def process_pending_calendar_request() -> Dict[str, Any]:
         message = str(exc) if isinstance(exc, CalendarError) else "Calendar provider request failed"
         try:
             _persist(job, status="failed", observed_at=_utc_now(),
-                     provider_status=result.get("status") if isinstance(result, dict) else None,
+                     provider_status=_provider_status(result),
+                     provider_request_id=result.get("request_id") if isinstance(result, dict) else None,
                      dates=dates, error_code=code, error_message=message)
         except Exception:
             code = "persistence_failed"
@@ -307,4 +371,5 @@ def process_pending_calendar_request() -> Dict[str, Any]:
             })
         except Exception:
             code = "persistence_failed"
-        return {"processed": 1, "status": "failed", "request_id": job["id"], "error_code": code}
+        return {"processed": 1, "status": "failed", "request_id": job["id"], "error_code": code,
+                "provider_status": _provider_status(result), "provider_outcome": _provider_outcome(result)}
