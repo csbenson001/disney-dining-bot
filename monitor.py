@@ -18,12 +18,15 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -522,12 +525,229 @@ def check_restaurant(restaurant: dict, token: str) -> List[Slot]:
 
 # ── Playwright browser checks for VPS worker ───────────────────────────────
 
+# Disney's edge answers automated browsers with this when it wants proof of a
+# real visitor. The worker reports it and stops; it does not try to get past it.
+BOT_CHECK_STATUS = 428
+
+_GUARD_INTERVAL_SECS = 1.0
+# After the guard kills the renderers, the caller gets this long to close the
+# browser cleanly (so the profile is flushed) before everything is killed.
+_GUARD_KILL_GRACE_SECS = 5.0
+
+_poll_deadline: Optional[float] = None   # time.monotonic(); None before the first poll
+
+_AVAILABILITY_FETCH_JS = """async ({partySize, start, end, facilityId, token}) => {
+  try {
+    const resp = await fetch(`/dine-res/api/availability/${partySize}/${start},${end}?facilityId=${facilityId}&entityType=restaurant`,
+      { headers: { 'Authorization': token, 'x-function-name': 'getAvailability',
+                   'x-disney-internal-dine-vas-365': 'true', 'x-disney-internal-dine-vas-eks': 'true',
+                   'accept': 'application/json, text/plain, */*' }});
+    if (resp.status === 200) return { status: 200, data: await resp.json() };
+    return { status: resp.status, data: null };
+  } catch (e) {
+    return { status: 0, error: String(e) };
+  }
+}"""
+
+
 def _playwright_headless() -> bool:
     return os.environ.get("DISNEY_HEADLESS", "true").lower() not in {"0", "false", "no"}
 
 
 def _playwright_profile_dir() -> str:
     return os.environ.get("DISNEY_BROWSER_PROFILE_DIR", ".browser-profile")
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int((os.environ.get(name) or "").strip() or default)
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+def start_poll_budget() -> None:
+    """Start one poll's wall-clock budget for browser checks."""
+    global _poll_deadline
+    _poll_deadline = time.monotonic() + _env_int("DISNEY_POLL_BUDGET_SECS", 360, 60, 900)
+
+
+def extend_poll_budget(seconds: float) -> None:
+    """Give back time the poll spent outside browser checks (login recovery has its own cap)."""
+    global _poll_deadline
+    if _poll_deadline is not None and seconds > 0:
+        _poll_deadline += seconds
+
+
+def _browser_processes() -> List[Tuple[int, str]]:
+    """(pid, cmdline) of every Chromium process this process launched. Empty without /proc."""
+    try:
+        pids = [int(entry) for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return []
+    children = {}
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                stat = fh.read()
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(pid)
+
+    def cmdline(pid: int) -> str:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    found: List[Tuple[int, str]] = []
+    # (pid, True once a browser's main process has been passed on the way down)
+    stack = [(pid, False) for pid in children.get(os.getpid(), [])]
+    while stack:
+        pid, in_browser = stack.pop()
+        cmd = cmdline(pid)
+        if not in_browser and "--user-data-dir=" in cmd:
+            in_browser = True
+        if in_browser:
+            found.append((pid, cmd))
+        stack.extend((child, in_browser) for child in children.get(pid, []))
+    return found
+
+
+def _process_memory_kb(pid: int) -> int:
+    """Anonymous memory a process holds in RAM plus what it has in swap, in kB."""
+    total = 0
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith(("RssAnon:", "VmSwap:")):
+                    total += int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return total
+
+
+def _clear_profile_locks() -> None:
+    """Remove the lock files a SIGKILLed Chromium leaves in its profile; a stale one can stop the next launch."""
+    for leftover in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            os.unlink(os.path.join(_playwright_profile_dir(), leftover))
+        except OSError:
+            pass
+
+
+class _BrowserGuard:
+    """Wall-clock and memory limits for one browser launch.
+
+    A sync Playwright call that hangs cannot be interrupted from Python. On a
+    breach the guard kills the renderers, which makes the blocked call raise so
+    the caller closes the context normally; if the caller has not finished a
+    few seconds later it kills the rest of the browser too.
+    """
+
+    def __init__(self, name: str, poll_budget: bool = True) -> None:
+        self.name = name
+        self.started = time.monotonic()
+        self.budget_secs = _env_int("DISNEY_PAGE_BUDGET_SECS", 120, 30, 300)
+        self.deadline = self.started + self.budget_secs
+        self._time_limit = f"ran past the {self.budget_secs}s page time limit"
+        if poll_budget and _poll_deadline is not None and _poll_deadline < self.deadline:
+            self.deadline = _poll_deadline
+            self._time_limit = "was still open when this poll's time budget ran out"
+        self.mem_limit_mb = _env_int("DISNEY_BROWSER_MEM_LIMIT_MB", 1000, 200, 8000)
+        self.mem_mb: Optional[int] = None   # last sample; None until /proc shows the browser
+        self.peak_mb = 0
+        self.tripped = ""
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="browser-guard", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def seconds_left(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def check(self) -> bool:
+        """Take one sample. Kills the renderers and returns True when a limit is broken."""
+        procs = _browser_processes()
+        if procs:
+            self.mem_mb = sum(_process_memory_kb(pid) for pid, _cmd in procs) // 1024
+            self.peak_mb = max(self.peak_mb, self.mem_mb)
+        if self.seconds_left() <= 0:
+            reason = self._time_limit
+        elif self.mem_mb is not None and self.mem_mb > self.mem_limit_mb:
+            reason = f"used {self.mem_mb} MB of memory (limit {self.mem_limit_mb} MB)"
+        else:
+            return False
+        if self._stop.is_set():
+            # The caller has closed this browser; anything in /proc now belongs to the next check.
+            return False
+        self.tripped = reason
+        print(f"[monitor] {self.name}: stopping the browser: it {self.tripped}.", flush=True)
+        self._kill(procs, renderers_only=True)
+        return True
+
+    @staticmethod
+    def _kill(procs: List[Tuple[int, str]], renderers_only: bool) -> None:
+        for pid, cmd in procs:
+            if renderers_only and "--type=renderer" not in cmd:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _run(self) -> None:
+        while not self._stop.wait(_GUARD_INTERVAL_SECS):
+            if self.check():
+                if not self._stop.wait(_GUARD_KILL_GRACE_SECS):
+                    self._kill(_browser_processes(), renderers_only=False)
+                    _clear_profile_locks()
+                return
+
+
+@contextmanager
+def _guarded_browser(playwright, name: str, poll_budget: bool = True):
+    """Launch the persistent profile under a _BrowserGuard. Yields (context, guard); always closes the context.
+
+    Calendar work runs between alert polls in the same process, so it passes
+    poll_budget=False: the last poll's spent budget must not block it.
+    """
+    if poll_budget and _poll_deadline is not None and time.monotonic() >= _poll_deadline:
+        raise RuntimeError(f"[monitor] {name}: not checked; this poll's browser time budget is used up.")
+    guard = _BrowserGuard(name, poll_budget)
+    guard.start()
+    context = None
+    try:
+        context = playwright.chromium.launch_persistent_context(
+            _playwright_profile_dir(),
+            headless=_playwright_headless(),
+            args=["--no-sandbox"],
+        )
+        yield context, guard
+    except Exception as exc:
+        if guard.tripped:
+            raise RuntimeError(f"[monitor] {name}: browser stopped because it {guard.tripped}.") from exc
+        raise
+    finally:
+        try:
+            if context is not None:
+                context.close()
+        except Exception:
+            if not guard.tripped:
+                raise
+        finally:
+            guard.stop()
+            if guard.peak_mb:
+                print(f"[monitor] {name}: browser memory peak {guard.peak_mb} MB, "
+                      f"open {int(time.monotonic() - guard.started)}s.", flush=True)
 
 
 def _token_from_playwright_context(context) -> str:
@@ -569,6 +789,24 @@ def _token_from_playwright_context(context) -> str:
         f"{'token cookie present but not refreshable' if has_cookie else 'token cookie missing'}; "
         f"{detail}. Re-seed the VPS browser profile with seed_disney_session.py."
     )
+
+
+def disney_session_seconds_left(context) -> int:
+    """Seconds of life left on the profile's Disney access token; 0 when absent or unreadable."""
+    try:
+        cookies = context.cookies(["https://disneyworld.disney.go.com", "https://disney.go.com"])
+        remaining = 0
+        for cookie in cookies or []:
+            if cookie.get("name") != TOKEN_COOKIE_NAME:
+                continue
+            state = _token_state_from_cookie_value(cookie.get("value", ""))
+            if state.access_token and state.expires_at:
+                candidate = int(state.expires_at - time.time())
+                if candidate > remaining:
+                    remaining = candidate
+        return max(0, remaining)
+    except Exception:
+        return 0
 
 
 def _parse_availability_response(
@@ -644,51 +882,27 @@ def check_slots_via_playwright(restaurant: dict) -> List[Slot]:
     start, end = min(dates), max(dates)
     url = f"https://disneyworld.disney.go.com/dine-res/restaurant/{slug}"
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            _playwright_profile_dir(),
-            headless=_playwright_headless(),
-            args=["--no-sandbox"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        try:
+        with _guarded_browser(p, name) as (context, _guard):
+            page = context.pages[0] if context.pages else context.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(int(os.environ.get("DISNEY_AKAMAI_WARMUP_MS", "8000")))
             token = _token_from_playwright_context(context)
-
-            result = page.evaluate(
-                """async ({partySize, start, end, facilityId, token}) => {
-                  try {
-                    const resp = await fetch(
-                      `/dine-res/api/availability/${partySize}/${start},${end}?facilityId=${facilityId}&entityType=restaurant`,
-                      { headers: {
-                        'Authorization': token,
-                        'x-function-name': 'getAvailability',
-                        'x-disney-internal-dine-vas-365': 'true',
-                        'x-disney-internal-dine-vas-eks': 'true',
-                        'accept': 'application/json, text/plain, */*',
-                      }}
-                    );
-                    return { status: resp.status, data: resp.status === 200 ? await resp.json() : null };
-                  } catch (e) {
-                    return { status: 0, error: String(e) };
-                  }
-                }""",
-                {
-                    "partySize": party_size,
-                    "start": start,
-                    "end": end,
-                    "facilityId": facility_id,
-                    "token": token,
-                },
-            )
-        finally:
-            context.close()
+            fetch_args = {
+                "partySize": party_size,
+                "start": start,
+                "end": end,
+                "facilityId": facility_id,
+                "token": token,
+            }
+            result = page.evaluate(_AVAILABILITY_FETCH_JS, fetch_args)
 
     if result.get("status") == 404:
         print(f"[monitor] {name}: no availability returned by Disney.")
         return []
     if result.get("status") != 200:
-        raise RuntimeError(f"[monitor] {name}: HTTP {result.get('status')} from availability API {result.get('error', '')}")
+        status = result.get("status")
+        hint = " (Disney bot check; see TROUBLESHOOTING.md 2.5)" if status == BOT_CHECK_STATUS else ""
+        raise RuntimeError(f"[monitor] {name}: HTTP {status} from availability API{hint} {result.get('error', '')}")
     slots = _parse_availability_response(
         data=result.get("data") or {},
         facility_id=facility_id,
@@ -715,12 +929,8 @@ def fetch_calendar_availability_via_playwright(
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            _playwright_profile_dir(), headless=_playwright_headless(),
-            args=["--no-sandbox"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        try:
+        with _guarded_browser(p, f"calendar {slug}", poll_budget=False) as (context, _guard):
+            page = context.pages[0] if context.pages else context.new_page()
             page.goto(
                 f"https://disneyworld.disney.go.com/dine-res/restaurant/{slug}",
                 wait_until="domcontentloaded", timeout=45000,
@@ -757,8 +967,6 @@ def fetch_calendar_availability_via_playwright(
                 {"partySize": party_size, "start": start_date, "end": end_date,
                  "facilityId": facility_id, "token": token, "fetchTimeoutMs": fetch_timeout_ms},
             )
-        finally:
-            context.close()
 
 
 def get_calendar_days_via_playwright(facility_id: str, slug: str) -> List[str]:
@@ -770,13 +978,8 @@ def get_calendar_days_via_playwright(facility_id: str, slug: str) -> List[str]:
 
     url = f"https://disneyworld.disney.go.com/dine-res/restaurant/{slug}"
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            _playwright_profile_dir(),
-            headless=_playwright_headless(),
-            args=["--no-sandbox"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        try:
+        with _guarded_browser(p, f"calendar days {slug}", poll_budget=False) as (context, _guard):
+            page = context.pages[0] if context.pages else context.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(int(os.environ.get("DISNEY_AKAMAI_WARMUP_MS", "8000")))
             token = _token_from_playwright_context(context)
@@ -799,8 +1002,6 @@ def get_calendar_days_via_playwright(facility_id: str, slug: str) -> List[str]:
                 }""",
                 {"facilityId": facility_id, "token": token},
             )
-        finally:
-            context.close()
 
     if result.get("status") != 200:
         raise RuntimeError(f"HTTP {result.get('status')} {result.get('error', '')}")
@@ -980,13 +1181,8 @@ def check_scheduled_activity_slots_via_playwright(restaurant: dict) -> List[Slot
 
     slots: List[Slot] = []
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            _playwright_profile_dir(),
-            headless=_playwright_headless(),
-            args=["--no-sandbox"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        try:
+        with _guarded_browser(p, name) as (context, _guard):
+            page = context.pages[0] if context.pages else context.new_page()
             page.goto(_sa_page_url(slug), wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(int(os.environ.get("DISNEY_AKAMAI_WARMUP_MS", "8000")))
             details = page.evaluate(_SA_FETCH_JS, f"{SA_API_BASE}/details/{slug}/")
@@ -1015,8 +1211,6 @@ def check_scheduled_activity_slots_via_playwright(restaurant: dict) -> List[Slot
                     time_to=time_to,
                 ))
                 page.wait_for_timeout(800)
-        finally:
-            context.close()
 
     print(f"[monitor] {name}: {len(slots)} slot(s) found via scheduled-activity API.")
     return slots

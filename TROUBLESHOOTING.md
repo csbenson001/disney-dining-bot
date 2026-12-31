@@ -104,9 +104,32 @@ In practice, manually re-seeding (§3) is faster and resets the same condition.
 
 ### 2.4 Other miscellaneous failures
 
-* `HTTP 428` — Disney's Akamai is challenging us. Same fix as §2.1: re-seed.
+* `HTTP 428` — Disney's bot check, not a login problem. Re-seeding does not clear it; see §2.5.
 * `RuntimeError: Playwright is not installed` — `pip install -r requirements.txt && python3 -m playwright install chromium` inside the venv.
 * `EPIPE` / Node driver crash when running the seeder by hand — usually a stale `SingletonLock` in the Chrome profile (see §4).
+
+### 2.5 `HTTP 428` from the availability API (Disney's bot check)
+
+```
+[monitor] Space 220 Lounge: HTTP 428 from availability API (Disney bot check; see TROUBLESHOOTING.md 2.5)
+```
+
+Disney's edge (Akamai) is asking for proof that the visitor is a real person's browser. The upstream project reports that this started on 2026-11-11 for every dining restaurant, on any network, signed in or not, and that re-seeding does not clear it. Scheduled activities (Harmony Barber Shop) use a different API and were not affected.
+
+The worker reports the 428 as a failed check, keeps that restaurant's alert baseline, and moves on. It deliberately does not try to solve or get around the challenge. Upstream has code for that; we left it out because it defeats a control Disney put there on purpose. If dining checks return 428 steadily, this worker is not a usable dining source, and the fix is a different source, not a setting here.
+
+### 2.6 `stopping the browser: it ...`
+
+A limit fired, so one stuck page could not hang the whole worker. That check fails, its alert baseline is kept, and the poll carries on.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `DISNEY_POLL_BUDGET_SECS` | 360 (60 to 900) | Browser checks in one poll stop here. Restaurants not reached are reported as failed. Login recovery and calendar work are not counted. |
+| `DISNEY_PAGE_BUDGET_SECS` | 120 (30 to 300) | One page's browser is stopped after this long, however it is stuck. |
+| `DISNEY_BROWSER_MEM_LIMIT_MB` | 1000 (200 to 8000) | The browser is stopped above this much memory (RAM plus swap, all Chromium processes). |
+| `POLL_HARD_TIMEOUT_SECS` | 900 | Last-resort kill of the whole poll. `RUN_ONCE=1` only. |
+
+Each check logs `browser memory peak N MB, open Ns`. If healthy polls peak near the limit, raise the limit.
 
 ---
 
