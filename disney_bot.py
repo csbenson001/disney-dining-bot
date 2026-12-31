@@ -16,6 +16,7 @@ import schedule
 import yaml
 from dotenv import load_dotenv
 
+import monitor
 import storage
 import watch_store
 from monitor import DisneyAuthRequired, Slot, check_slots_for_restaurant
@@ -394,6 +395,7 @@ def poll(config: Optional[dict] = None) -> None:
     errors = []
     failed_open_prefixes = []
     did_send_session_manual_alert = False
+    monitor.start_poll_budget()
     for restaurant in grouped:
         name = restaurant.get("name", "?")
         try:
@@ -433,7 +435,10 @@ def poll(config: Optional[dict] = None) -> None:
         if can_attempt:
             print("[bot] Disney auth error detected — activating Login Agent...")
             login_agent_triggered = True
+            recovery_started = time.monotonic()
             recovered = attempt_disney_session_recovery()
+            # The seeder has its own 6-minute cap; it does not eat the check budget.
+            monitor.extend_poll_budget(time.monotonic() - recovery_started)
             if recovered:
                 print("[bot] Login Agent succeeded — retrying failed restaurants...")
                 errors = []
@@ -447,6 +452,8 @@ def poll(config: Optional[dict] = None) -> None:
                         all_slots.extend(owner_slots)
                     except Exception as e:
                         errors.append({"restaurant": name, "category": _error_category(e), "error": str(e)})
+                        # Keep this restaurant's baseline, or its open tables text again next poll.
+                        failed_open_prefixes.extend(_watch_open_prefix(watch) for watch in restaurant.get("watches", []))
                         print(f"[bot] Retry failed for {name}: {e}")
                 auth_failed = any(error.get("category") == "disney_auth" for error in errors)
             else:

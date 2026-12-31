@@ -276,7 +276,7 @@ For end-to-end diagnostic patterns, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
 - **Stale `SingletonLock` in `.browser-profile/`** can crash a manually-launched seeder with an immediate Node `EPIPE` traceback. Remove `.browser-profile/SingletonLock`, `SingletonCookie`, `SingletonSocket` and retry.
 - **Disney session expired:** push credentials from macOS via `pbpaste | python3 scripts/sync_disney_login_to_vps.py --password-stdin --run-seed-and-poll`. If manual MFA/CAPTCHA completion is required, omit `--run-seed-and-poll` and SSH in with a TTY to run `DISNEY_HEADLESS=false xvfb-run -a python3 seed_disney_session.py` so you can interact with the browser.
 - **Dedicated Disney bot login:** `DISNEY_LOGIN_EMAIL` and `DISNEY_LOGIN_PASSWORD` live only in the VPS `.env`. `seed_disney_session.py` attempts automated login and verifies the Disney auth cookie via `_fill_first_any_frame`.
-- **428 errors:** re-seed the VPS browser session and verify `DISNEY_BROWSER_PROFILE_DIR` persists across worker runs.
+- **428 errors:** Disney's bot check, not an expired login. Re-seeding does not clear it. See `TROUBLESHOOTING.md` §2.5.
 - **Missing X server / Playwright headed error:** run manual worker commands under `xvfb-run -a` on the VPS.
 - **Worker not running:** `systemctl status disney-dining-bot.timer`.
 - **Gist rate limit/conflict:** rare. Wait a few minutes; the 10-minute polling interval should avoid this normally.

@@ -7,5 +7,9 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=/opt/disney-dining-bot
 Environment=PROJECT_DIR=/opt/disney-dining-bot
+# The timer starts one poll at a time; without this run_bot.sh runs as a daemon.
+Environment=RUN_ONCE=1
 Environment=PATH=/opt/disney-dining-bot/.venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/xvfb-run -a /bin/bash /opt/disney-dining-bot/run_bot.sh
+# oneshot units have no start timeout by default; a hung poll would run forever.
+TimeoutStartSec=960
